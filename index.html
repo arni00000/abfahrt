@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a1656">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Abfahrt</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#050a2e;color:#fff;font-family:"Roboto Condensed","Arial Narrow",Arial,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:720px;margin:0 auto;padding:12px}
+input,button{font:inherit;color:inherit}
+input[type=search]{width:100%;padding:12px;font-size:18px;background:#111d63;border:1px solid #3a4aa0;border-radius:6px}
+button{background:#111d63;border:1px solid #3a4aa0;border-radius:6px;padding:8px 12px;cursor:pointer}
+button[aria-pressed=true]{background:#fff;color:#0a1656;font-weight:700}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+#hits button{display:block;width:100%;text-align:left;margin-top:4px}
+.board{background:#0a1656;border:6px solid #1b1f2b;border-radius:8px;margin:12px 0;font-variant-numeric:tabular-nums}
+.head{display:flex;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:2px solid #fff;font-size:22px;font-weight:700}
+.dep{display:grid;grid-template-columns:56px 1fr auto;gap:10px;align-items:center;padding:8px 12px;font-size:24px;border-bottom:1px solid #23317f}
+.line{text-align:center;border-radius:4px;font-weight:700;font-size:20px;padding:2px 0}
+.dest{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.min{text-align:right;font-weight:700}
+.late{color:#ffd800;font-size:16px;margin-right:6px}
+.cancel .dest,.cancel .min{text-decoration:line-through;color:#ff8a80}
+.note{padding:12px;color:#ffd800}
+h2{font-size:14px;margin:16px 0 0;color:#aab4e8;text-transform:uppercase}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<input type="search" id="q" placeholder="Station suchen, z. B. Leonrodplatz" autocomplete="off">
+<div id="hits"></div>
+<div id="favs" class="row"></div>
+<section id="app" hidden>
+<div class="board"><div class="head"><span id="name"></span><span id="clock"></span></div><div id="list"></div></div>
+<div class="row"><button id="fav"></button><button id="full">Vollbild</button></div>
+<h2>Verkehrsmittel</h2><div id="types" class="row"></div>
+<h2>Linie und Richtung (nichts gewählt = alle)</h2><div id="dirs" class="row"></div>
+</section>
+</main>
+<script>
+const API = 'https://www.mvg.de/api/bgw-pt/v3';
+const TYPES = {UBAHN:'U-Bahn', TRAM:'Tram', BUS:'Bus', SBAHN:'S-Bahn', REGIONAL_BUS:'Regionalbus', BAHN:'Zug'};
+const COLORS = {UBAHN:'#0065ae', TRAM:'#d82020', BUS:'#00586a', SBAHN:'#408335', REGIONAL_BUS:'#00586a', BAHN:'#555'};
+const UCOLORS = {U1:'#438136',U2:'#c40c37',U3:'#f36e31',U4:'#0ab38d',U5:'#b8740e',U6:'#006cb3'};
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+
+let cfg = load('cfg', null);          // {id, name, types:[], dirs:[]}
+let favs = load('favs', []);
+let deps = [], error = '', seq = 0, searchSeq = 0, timer;
+
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+function chip(label, on, click) { const b = el('button', '', label); b.setAttribute('aria-pressed', on); b.onclick = click; return b; }
+const toggle = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v];
+const key = d => d.label + '|' + d.destination;
+
+async function get(path) {
+  const r = await fetch(API + path, {cache: 'no-store'});
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+$('q').oninput = () => {
+  clearTimeout(timer);
+  const n = ++searchSeq, q = $('q').value.trim();
+  if (q.length < 2) return $('hits').replaceChildren();
+  timer = setTimeout(async () => {
+    try {
+      const res = (await get('/locations?query=' + encodeURIComponent(q))).filter(x => x.type === 'STATION').slice(0, 6);
+      if (n !== searchSeq) return;
+      $('hits').replaceChildren(...(res.length ? res.map(s => {
+        const b = el('button', '', s.name + ' (' + s.place + ')');
+        b.onclick = () => open_({id: s.globalId, name: s.name, types: [], dirs: []});
+        return b;
+      }) : [el('div', 'note', 'Keine Station gefunden.')]));
+    } catch (e) { if (n === searchSeq) $('hits').replaceChildren(el('div', 'note', 'Suche fehlgeschlagen: ' + e.message)); }
+  }, 250);
+};
+
+function open_(c) {
+  cfg = structuredClone(c); deps = []; error = '';
+  searchSeq++; clearTimeout(timer);
+  $('q').value = ''; $('hits').replaceChildren();
+  render(); refresh();
+}
+
+async function refresh() {
+  if (!cfg) return;
+  const n = ++seq;
+  // one request per type, so frequent lines do not crowd out rare ones
+  const types = cfg.types.length ? cfg.types : Object.keys(TYPES);
+  try {
+    const res = await Promise.all(types.map(t =>
+      get(`/departures?globalId=${encodeURIComponent(cfg.id)}&limit=30&transportTypes=${t}`)));
+    if (n !== seq) return;
+    deps = res.flat(); error = '';
+  } catch (e) { if (n !== seq) return; error = 'Keine aktuellen Daten: ' + e.message; }
+  render();
+}
+
+function persist() {
+  save('cfg', cfg);
+  const i = favs.findIndex(f => f.id === cfg.id);
+  if (i >= 0) { favs[i] = structuredClone(cfg); save('favs', favs); }
+}
+
+function render() {
+  $('favs').replaceChildren(...favs.map(f => chip('★ ' + f.name, cfg?.id === f.id, () => open_(f))));
+  $('app').hidden = !cfg;
+  if (!cfg) return;
+  save('cfg', cfg);
+  const now = Date.now();
+  $('name').textContent = cfg.name;
+  $('clock').textContent = new Date().toLocaleTimeString('de-DE', {hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Berlin'});
+  $('fav').textContent = favs.some(f => f.id === cfg.id) ? '★ Gespeichert (entfernen)' : '☆ Station speichern';
+
+  const time = d => d.realtimeDepartureTime ?? d.plannedDepartureTime;
+  const shown = deps
+    .filter(d => !cfg.types.length || cfg.types.includes(d.transportType))
+    .filter(d => !cfg.dirs.length || cfg.dirs.includes(key(d)))
+    .filter(d => time(d) > now - 30000)
+    .sort((a, b) => time(a) - time(b)).slice(0, 10);
+
+  const rows = shown.map(d => {
+    const row = el('div', 'dep' + (d.cancelled ? ' cancel' : ''));
+    const line = el('span', 'line', d.label);
+    line.style.background = UCOLORS[d.label] || COLORS[d.transportType] || '#555';
+    const min = el('span', 'min');
+    if (d.delayInMinutes > 0) min.append(el('span', 'late', '+' + d.delayInMinutes));
+    const m = Math.max(0, Math.floor((time(d) - now) / 60000));
+    min.append(d.cancelled ? 'fällt aus' : m === 0 ? 'jetzt' : m + ' min');
+    row.append(line, el('span', 'dest', d.destination), min);
+    return row;
+  });
+  if (error) rows.unshift(el('div', 'note', error));
+  if (!rows.length) rows.push(el('div', 'note', deps.length ? 'Keine Abfahrten für diese Auswahl.' : 'Lade Abfahrten …'));
+  $('list').replaceChildren(...rows);
+
+  $('types').replaceChildren(...Object.entries(TYPES).map(([t, name]) => chip(name, cfg.types.includes(t), () => {
+    cfg.types = toggle(cfg.types, t); cfg.dirs = []; persist(); render(); refresh();
+  })));
+
+  // keep selected directions visible even when nothing departs right now
+  const all = [...new Set([...deps.filter(d => !cfg.types.length || cfg.types.includes(d.transportType)).map(key), ...cfg.dirs])]
+    .sort((a, b) => a.localeCompare(b, 'de', {numeric: true}));
+  $('dirs').replaceChildren(...all.map(k => chip(k.replace('|', ' → '), cfg.dirs.includes(k), () => {
+    cfg.dirs = toggle(cfg.dirs, k); persist(); render();
+  })));
+}
+
+$('fav').onclick = () => {
+  favs = favs.some(f => f.id === cfg.id) ? favs.filter(f => f.id !== cfg.id) : [...favs, structuredClone(cfg)];
+  save('favs', favs); render();
+};
+$('full').onclick = () => document.documentElement.requestFullscreen?.();
+
+setInterval(refresh, 30000);
+setInterval(() => cfg && render(), 10000);
+document.addEventListener('visibilitychange', () => document.hidden || refresh());
+render(); refresh();
+</script>
+</body>
+</html>
